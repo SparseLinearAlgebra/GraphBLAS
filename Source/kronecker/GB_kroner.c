@@ -28,6 +28,7 @@
 #include "emult/GB_emult.h"
 #include "slice/include/GB_search_for_vector.h"
 #include "jitifyer/GB_stringify.h"
+#include "memory/include/GB_memory_macros.h"
 
 GrB_Info GB_kroner                  // C = kron (A,B)
 (
@@ -103,6 +104,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     const int64_t avdim = A->vdim ;
     const int64_t anvec = A->nvec ;
     const int64_t anz = GB_nnz (A) ;
+    const int64_t asize = A->type->size ;
 
     GB_Bp_DECLARE (Bp, const) ; GB_Bp_PTR (Bp, B) ;
     GB_Bh_DECLARE (Bh, const) ; GB_Bh_PTR (Bh, B) ;
@@ -111,6 +113,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     const int64_t bvdim = B->vdim ;
     const int64_t bnvec = B->nvec ;
     const int64_t bnz = GB_nnz (B) ;
+    const int64_t bsize = B->type->size ;
 
     //--------------------------------------------------------------------------
     // determine the number of threads to use
@@ -133,7 +136,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     bool C_iso = GB_emult_iso (cscalar, ctype, A, B, op) ;
 
     //--------------------------------------------------------------------------
-    // allocate the output matrix C
+    // compute info of the output matrix C
     //--------------------------------------------------------------------------
 
     // C has the same type as z for the multiply operator, z=op(x,y)
@@ -155,7 +158,218 @@ GrB_Info GB_kroner                  // C = kron (A,B)
 
     // C is hypersparse if either A or B are hypersparse.  It is never bitmap.
     bool C_is_hyper = (cvdim > 1) && (Ah != NULL || Bh != NULL) ;
+
+    //--------------------------------------------------------------------------
+    // get operator
+    //--------------------------------------------------------------------------
+
+    GxB_binary_function fmult = op->binop_function ;
+    GxB_index_binary_function fmult_idx = op->idxbinop_function ;
+    GB_Opcode opcode = op->opcode ;
+    bool op_is_positional = GB_OPCODE_IS_POSITIONAL (opcode) ;
+    const void *theta = op->theta ;
+    GB_cast_function cast_A = NULL, cast_B = NULL ;
+    if (!A_is_pattern)
+    { 
+        cast_A = GB_cast_factory (op->xtype->code, A->type->code) ;
+    }
+    if (!B_is_pattern)
+    { 
+        cast_B = GB_cast_factory (op->ytype->code, B->type->code) ;
+    }
+
+    //--------------------------------------------------------------------------
+    // count nonzero elements in result
+    //--------------------------------------------------------------------------
+
     bool C_is_full = GB_as_if_full (A) && GB_as_if_full (B) ;
+    const bool A_iso = A->iso ;
+    const bool B_iso = B->iso ;
+
+    int64_t kC ;
+    GrB_Index cnz = 0 ;
+    int64_t nvec_nonempty = 0 ;
+    size_t p_size ;
+    int64_t *restrict p = GB_MALLOC_MEMORY (cnvec + 1, sizeof(int64_t), &(p_size)) ;
+    ASSERT (p_size == GB_Global_memtable_size (p)) ;
+    GB_memset (p, 0, p_size, nthreads) ;
+
+    size_t h_size = 0, hp_size = 0 ;
+    int64_t *restrict h = NULL ;
+    int64_t *restrict hp = NULL ;
+    
+    GB_Ai_DECLARE (Ai, const) ; GB_Ai_PTR (Ai, A) ;
+    GB_Bi_DECLARE (Bi, const) ; GB_Bi_PTR (Bi, B) ;
+    
+    #define GB_A_TYPE GB_void
+    #define GB_B_TYPE GB_void
+    const GB_A_TYPE *restrict Ax = (GB_A_TYPE *) A->x ;
+    const GB_B_TYPE *restrict Bx = (GB_B_TYPE *) B->x ;
+
+    if (!C_iso && !op_is_positional)
+    {
+        struct GB_Matrix_opaque stub_header ;
+        GrB_Matrix C_stub = &stub_header ; 
+        C_stub->magic = GB_MAGIC ;
+        // map working arrays into the stub matrix
+        C_stub->type  = ctype ;
+        C_stub->iso = C_iso ;
+        C_stub->p = p ;
+        C_stub->nvec = 0 ;
+        // via the JIT kernel
+        info = GB_kroner_jit (C_stub, op, flipij, A, B, nthreads) ;
+
+        if (info == GrB_NO_VALUE)
+        { 
+            // via the generic kernel
+            #define GB_A_TYPE GB_void
+            #define GB_B_TYPE GB_void
+            #define GB_C_TYPE GB_void
+            #define GB_A_ISO A_iso
+            #define GB_B_ISO B_iso
+            #define GB_C_ISO C_iso
+            #define P_PTR (p)
+            const bool A_iso = A->iso ;
+            const bool B_iso = B->iso ;
+            const int64_t asize = A->type->size ;
+            const int64_t bsize = B->type->size ;
+
+            #define GB_DECLAREA(a) GB_void a [GB_VLA(asize)]
+            #define GB_DECLAREB(b) GB_void b [GB_VLA(bsize)]
+
+            #define GB_GETA(a,Ax,p,iso)                         \
+            {                                                   \
+                if (!A_is_pattern)                              \
+                {                                               \
+                    cast_A (a, Ax + (p)*asize, asize) ;         \
+                }                                               \
+            }
+
+            #define GB_GETB(b,Bx,p,iso)                         \
+            {                                                   \
+                if (!B_is_pattern)                              \
+                {                                               \
+                    cast_B (b, Bx + (p)*bsize, bsize) ;         \
+                }                                               \
+            }
+
+            #define GB_KRONECKER_OP(Cx,pC,a,ix,jx,b,iy,jy)      \
+            {                                                   \
+                if (fmult != NULL)                              \
+                {                                               \
+                    /* standard binary operator */              \
+                    fmult (Cx +(pC)*csize, a, b) ;              \
+                }                                               \
+                else                                            \
+                {                                               \
+                    /* index binary operator */                 \
+                    if (flipij)                                 \
+                    {                                           \
+                        fmult_idx (Cx +(pC)*csize,              \
+                            a, jx, ix, b, jy, iy, theta) ;      \
+                    }                                           \
+                    else                                        \
+                    {                                           \
+                        fmult_idx (Cx +(pC)*csize,              \
+                            a, ix, jx, b, iy, jy, theta) ;      \
+                    }                                           \
+                }                                               \
+            }
+
+            #define GB_GENERIC
+            #include "ewise/include/GB_ewise_shared_definitions.h"
+            #include "kronecker/template/GB_kroner_sel_template.c"
+        }
+        
+        if (info == GrB_SUCCESS) 
+        { 
+            p = (int64_t *) C_stub->p ;
+        }
+
+        GB_cumsum (p, false, cnvec, NULL, nthreads, Werk) ;
+
+        if (!(C_is_full = (C_is_full && cnz == cnzmax) ))
+        { 
+            if (C_is_hyper)
+            { 
+                h = GB_MALLOC_MEMORY (cnvec, sizeof(int64_t), &(h_size)) ;
+                hp = GB_MALLOC_MEMORY (cnvec, sizeof(int64_t), &(hp_size)) ;
+                ASSERT (h_size == GB_Global_memtable_size (h) && hp_size == GB_Global_memtable_size (hp)) ;
+                GB_memset (h, 0, h_size, nthreads) ;
+                GB_memset (hp, 0, hp_size, nthreads) ;
+                for (kC = 0 ; kC < cnvec ; kC++)
+                { 
+                    if (p [kC + 1] > p [kC])
+                    { 
+                        int64_t kA = kC / bnvec ;
+                        int64_t kB = kC % bnvec ;
+                        const int64_t jA = GBh_A (Ah, kA) ;
+                        const int64_t jB = GBh_B (Bh, kB) ;
+
+                        h [nvec_nonempty++] = jA * bvdim + jB ;
+                        hp [nvec_nonempty] = p [kC + 1] ;
+                    }
+                }
+                cnz = hp[nvec_nonempty] ;
+            }
+            else
+            {
+                cnz = p[cnvec];
+            }
+        }
+    }
+
+    else if (!C_is_full)
+    {
+        h = GB_MALLOC_MEMORY (cnvec, sizeof(int64_t), &(h_size)) ;
+        ASSERT (h_size == GB_Global_memtable_size (h)) ;
+        #pragma omp parallel for num_threads(nthreads) schedule(guided)
+        for (kC = 0 ; kC < cnvec ; kC++)
+        {
+            const int64_t kA = kC / bnvec ;
+            const int64_t kB = kC % bnvec ;
+
+            // get A(:,jA), the (kA)th vector of A
+            const int64_t jA = GBh_A (Ah, kA) ;
+            const int64_t aknz = (Ap == NULL) ? avlen :
+                (GB_IGET (Ap, kA+1) - GB_IGET (Ap, kA)) ;
+            // get B(:,jB), the (kB)th vector of B
+            const int64_t jB = GBh_B (Bh, kB) ;
+            const int64_t bknz = (Bp == NULL) ? bvlen :
+                (GB_IGET (Bp, kB+1) - GB_IGET (Bp, kB)) ;
+            // determine # entries in C(:,jC), the (kC)th vector of C
+            // int64_t kC = kA * bnvec + kB ;
+
+            p [kC] = aknz * bknz ;
+
+            if (C_is_hyper)
+            { 
+                h [kC] = jA * bvdim + jB ;
+            }
+        }
+
+        GB_cumsum (p, false, cnvec, &(C->nvec_nonempty), nthreads, Werk) ;
+        cnz = p[cnvec] ;
+        if (C_is_hyper) nvec_nonempty = cnvec ;
+    }
+
+    //--------------------------------------------------------------------------
+    // quick return if C is empty
+    //--------------------------------------------------------------------------
+
+    if (cnz == 0)
+    { 
+        GB_FREE_MEMORY(&p, p_size) ;
+        if (h != NULL) GB_FREE_MEMORY(&h, h_size) ;
+        if (hp != NULL) GB_FREE_MEMORY(&hp, hp_size) ;
+        GB_FREE_WORKSPACE ;
+        return (GrB_SUCCESS) ;
+    }
+
+    //--------------------------------------------------------------------------
+    // allocate the output matrix C
+    //--------------------------------------------------------------------------
+
     int C_sparsity = C_is_full ? GxB_FULL :
         ((C_is_hyper) ? GxB_HYPERSPARSE : GxB_SPARSE) ;
 
@@ -163,12 +377,23 @@ GrB_Info GB_kroner                  // C = kron (A,B)
 
     bool Cp_is_32, Cj_is_32, Ci_is_32 ;
     GB_determine_pji_is_32 (&Cp_is_32, &Cj_is_32, &Ci_is_32,
-        C_sparsity, cnzmax, (int64_t) cvlen, (int64_t) cvdim, Werk) ;
+        C_sparsity, cnz, (int64_t) cvlen, (int64_t) cvdim, Werk) ;
 
-    GB_OK (GB_new_bix (&C, // full, sparse, or hyper; existing header
+    // C_is_hyper special case: allocate only nvec_nonempty vectors
+    if (C_is_hyper)
+    { 
+        GB_OK (GB_new_bix (&C, // full, sparse, or hyper; existing header
         ctype, (int64_t) cvlen, (int64_t) cvdim, GB_ph_malloc, C_is_csc,
-        C_sparsity, true, B->hyper_switch, cnvec, cnzmax, true, C_iso,
+        C_sparsity, true, B->hyper_switch, nvec_nonempty, cnz, true, C_iso,
         Cp_is_32, Cj_is_32, Ci_is_32)) ;
+    }
+    else
+    { 
+        GB_OK (GB_new_bix (&C, // full, sparse, or hyper; existing header
+        ctype, (int64_t) cvlen, (int64_t) cvdim, GB_ph_malloc, C_is_csc,
+        C_sparsity, true, B->hyper_switch, cnvec, cnz, true, C_iso,
+        Cp_is_32, Cj_is_32, Ci_is_32)) ;
+    }
 
     //--------------------------------------------------------------------------
     // compute the column counts of C: Cp and Ch if C is hypersparse
@@ -180,39 +405,33 @@ GrB_Info GB_kroner                  // C = kron (A,B)
 
     if (!C_is_full)
     { 
-        // C is sparse or hypersparse
-        int64_t kC ;
-        #pragma omp parallel for num_threads(nthreads) schedule(static)
-        for (kC = 0 ; kC < cnvec ; kC++)
-        {
-            const int64_t kA = kC / bnvec ;
-            const int64_t kB = kC % bnvec ;
-            // get A(:,jA), the (kA)th vector of A
-            const int64_t jA = GBh_A (Ah, kA) ;
-            const int64_t aknz = (Ap == NULL) ? avlen :
-                (GB_IGET (Ap, kA+1) - GB_IGET (Ap, kA)) ;
-            // get B(:,jB), the (kB)th vector of B
-            const int64_t jB = GBh_B (Bh, kB) ;
-            const int64_t bknz = (Bp == NULL) ? bvlen :
-                (GB_IGET (Bp, kB+1) - GB_IGET (Bp, kB)) ;
-            // determine # entries in C(:,jC), the (kC)th vector of C
-            // int64_t kC = kA * bnvec + kB ;
-            // Cp [kC] = aknz * bknz ;
-            GB_ISET (Cp, kC, aknz * bknz) ;
-            if (C_is_hyper)
+        if (C_is_hyper)
+        { 
+            C->nvec = nvec_nonempty ;
+            GB_nvec_nonempty_set (C, nvec_nonempty) ;
+
+            for (int64_t i = 0; i < nvec_nonempty; i++) 
             { 
-                // Ch [kC] = jA * bvdim + jB ;
-                GB_ISET (Ch, kC, jA * bvdim + jB) ;
+                GB_ISET (Ch, i, h[i]) ; 
             }
+            GB_FREE_MEMORY (&h, h_size) ;
+
+            for (int64_t i = 0; i <= nvec_nonempty; i++) 
+            { 
+                GB_ISET (Cp, i, hp[i]) ;
+            }
+            C->nvals = GB_IGET (Cp, nvec_nonempty) ;
+            GB_FREE_MEMORY (&hp, hp_size) ;
         }
-
-        int64_t nvec_nonempty ;
-        GB_cumsum (Cp, Cp_is_32, cnvec, &nvec_nonempty, nthreads, Werk) ;
-        GB_nvec_nonempty_set (C, nvec_nonempty) ;
-        C->nvals = GB_IGET (Cp, cnvec) ;
-        if (C_is_hyper) C->nvec = cnvec ;
+        else
+        { 
+            for (int64_t i = 0; i <= cnvec; i++) 
+            { 
+                GB_ISET (Cp, i, p[i]) ;
+            }
+            C->nvals = GB_IGET (Cp, cnvec) ;
+        }
     }
-
     C->magic = GB_MAGIC ;
 
     //--------------------------------------------------------------------------
@@ -233,23 +452,19 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     }
 
     //--------------------------------------------------------------------------
-    // quick return if C is empty
-    //--------------------------------------------------------------------------
-
-    int64_t cnz = GB_nnz (C) ;
-    if (cnz == 0)
-    { 
-        GB_FREE_WORKSPACE ;
-        return (GrB_SUCCESS) ;
-    }
-
-    //--------------------------------------------------------------------------
     // C = kron (A,B)
     //--------------------------------------------------------------------------
 
+    // temporarily use full-length p so the fill kernel can index
+    // all vectors 0..cnvec-1
+    void *temporary_p = C->p ;
+    C->p = p ;
+    
     // via the JIT kernel
     info = GB_kroner_jit (C, op, flipij, A, B, nthreads) ;
 
+    C->p = temporary_p ;
+    
     if (info == GrB_NO_VALUE)
     { 
         // via the generic kernel
@@ -264,20 +479,8 @@ GrB_Info GB_kroner                  // C = kron (A,B)
         const int64_t asize = A->type->size ;
         const int64_t bsize = B->type->size ;
 
-        GxB_binary_function fmult = op->binop_function ;
-        GxB_index_binary_function fmult_idx = op->idxbinop_function ;
-        const void *theta = op->theta ;
-        GB_cast_function cast_A = NULL, cast_B = NULL ;
-        if (!A_is_pattern)
-        { 
-            cast_A = GB_cast_factory (op->xtype->code, A->type->code) ;
-        }
-        if (!B_is_pattern)
-        { 
-            cast_B = GB_cast_factory (op->ytype->code, B->type->code) ;
-        }
-
         #define GB_C_IS_FULL C_is_full
+        #define GB_C_IS_HYPER C_is_hyper
 
         #define GB_DECLAREA(a) GB_void a [GB_VLA(asize)]
         #define GB_DECLAREB(b) GB_void b [GB_VLA(bsize)]
@@ -326,7 +529,18 @@ GrB_Info GB_kroner                  // C = kron (A,B)
         #include "kronecker/template/GB_kroner_template.c"
         info = GrB_SUCCESS ;
     }
+    
+    GB_FREE_MEMORY (&p, p_size) ;
 
+    if (h != NULL)
+    { 
+        GB_FREE_MEMORY (&h, h_size) ;
+    }
+    if (hp != NULL)
+    { 
+        GB_FREE_MEMORY (&hp, hp_size) ;
+    }
+    
     //--------------------------------------------------------------------------
     // remove empty vectors from C, if hypersparse
     //--------------------------------------------------------------------------
