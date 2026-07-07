@@ -11,6 +11,11 @@
 // C is the ztype of the operator.  C is hypersparse if either A or B are
 // hypersparse, full if both A and B are full, or sparse otherwise.  C is never
 // constructed as bitmap.
+//
+// If sel is not NULL, it is a user-defined selector function that determines
+// whether a computed value C(iC,jC) should be kept in the result matrix.
+// The selector is called as sel(&result, &value), where result is a bool
+// that should be set to true if the value should be kept, false otherwise.
 
 #define GB_FREE_WORKSPACE       \
 {                               \
@@ -40,6 +45,8 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     bool A_is_pattern,              // true if values of A are not used
     const GrB_Matrix B_in,          // input matrix
     bool B_is_pattern,              // true if values of B are not used
+    const GrB_IndexUnaryOp select,  // optional selector for C, unused if NULL
+    const void *y,                  // third input: scalar y
     GB_Werk Werk
 )
 {
@@ -179,6 +186,12 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     }
 
     //--------------------------------------------------------------------------
+    // get selector
+    //--------------------------------------------------------------------------
+
+    GxB_index_unary_function sel = (select == NULL) ? NULL : select->idxunop_function ;
+
+    //--------------------------------------------------------------------------
     // count nonzero elements in result
     //--------------------------------------------------------------------------
 
@@ -206,7 +219,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     const GB_A_TYPE *restrict Ax = (GB_A_TYPE *) A->x ;
     const GB_B_TYPE *restrict Bx = (GB_B_TYPE *) B->x ;
 
-    if (!C_iso && !op_is_positional)
+    if (!C_iso)
     {
         struct GB_Matrix_opaque stub_header ;
         GrB_Matrix C_stub = &stub_header ; 
@@ -217,7 +230,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
         C_stub->p = p ;
         C_stub->nvec = 0 ;
         // via the JIT kernel
-        info = GB_kroner_jit (C_stub, op, flipij, A, B, nthreads) ;
+        info = GB_kroner_jit (C_stub, op, sel, y, flipij, A, B, nthreads) ;
 
         if (info == GrB_NO_VALUE)
         { 
@@ -319,40 +332,6 @@ GrB_Info GB_kroner                  // C = kron (A,B)
         }
     }
 
-    else if (!C_is_full)
-    {
-        h = GB_MALLOC_MEMORY (cnvec, sizeof(int64_t), &(h_size)) ;
-        ASSERT (h_size == GB_Global_memtable_size (h)) ;
-        #pragma omp parallel for num_threads(nthreads) schedule(guided)
-        for (kC = 0 ; kC < cnvec ; kC++)
-        {
-            const int64_t kA = kC / bnvec ;
-            const int64_t kB = kC % bnvec ;
-
-            // get A(:,jA), the (kA)th vector of A
-            const int64_t jA = GBh_A (Ah, kA) ;
-            const int64_t aknz = (Ap == NULL) ? avlen :
-                (GB_IGET (Ap, kA+1) - GB_IGET (Ap, kA)) ;
-            // get B(:,jB), the (kB)th vector of B
-            const int64_t jB = GBh_B (Bh, kB) ;
-            const int64_t bknz = (Bp == NULL) ? bvlen :
-                (GB_IGET (Bp, kB+1) - GB_IGET (Bp, kB)) ;
-            // determine # entries in C(:,jC), the (kC)th vector of C
-            // int64_t kC = kA * bnvec + kB ;
-
-            p [kC] = aknz * bknz ;
-
-            if (C_is_hyper)
-            { 
-                h [kC] = jA * bvdim + jB ;
-            }
-        }
-
-        GB_cumsum (p, false, cnvec, &(C->nvec_nonempty), nthreads, Werk) ;
-        cnz = p[cnvec] ;
-        if (C_is_hyper) nvec_nonempty = cnvec ;
-    }
-
     //--------------------------------------------------------------------------
     // quick return if C is empty
     //--------------------------------------------------------------------------
@@ -360,8 +339,8 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     if (cnz == 0)
     { 
         GB_FREE_MEMORY(&p, p_size) ;
-        if (h != NULL) GB_FREE_MEMORY(&h, h_size) ;
-        if (hp != NULL) GB_FREE_MEMORY(&hp, hp_size) ;
+        GB_FREE_MEMORY(&h, h_size) ;
+        GB_FREE_MEMORY(&hp, hp_size) ;
         GB_FREE_WORKSPACE ;
         return (GrB_SUCCESS) ;
     }
@@ -461,7 +440,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     C->p = p ;
     
     // via the JIT kernel
-    info = GB_kroner_jit (C, op, flipij, A, B, nthreads) ;
+    info = GB_kroner_jit (C, op, sel, y, flipij, A, B, nthreads) ;
 
     C->p = temporary_p ;
     
@@ -531,15 +510,8 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     }
     
     GB_FREE_MEMORY (&p, p_size) ;
-
-    if (h != NULL)
-    { 
-        GB_FREE_MEMORY (&h, h_size) ;
-    }
-    if (hp != NULL)
-    { 
-        GB_FREE_MEMORY (&hp, hp_size) ;
-    }
+    GB_FREE_MEMORY (&h, h_size) ;
+    GB_FREE_MEMORY (&hp, hp_size) ;
     
     //--------------------------------------------------------------------------
     // remove empty vectors from C, if hypersparse
