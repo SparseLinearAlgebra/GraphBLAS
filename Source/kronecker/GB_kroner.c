@@ -237,7 +237,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
             Thunk->type->code, Thunk->type->size) ;
     }
 
-    const GB_void *y = (sel == NULL) ? NULL : &ythunk ;
+    const GB_void *y = (sel == NULL) ? NULL : ythunk ;
 
     //--------------------------------------------------------------------------
     // check if C is iso and compute its iso value if it is
@@ -378,7 +378,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
         {
             // Product-driven or mask-driven JIT count.
             const GrB_Matrix kernel_Mask = use_mask ? Mask : NULL ;
-            info = GB_kroner_jit (C_stub, op, select, y, flipij,
+            info = GB_kroner_jit (C_stub, op, select, y, flipij, flipij_sel,
                 A, A_transpose, B, B_transpose, kernel_Mask, use_mask && Mask_struct, false, nthreads) ;
         }
 

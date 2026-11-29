@@ -20,6 +20,8 @@ GB_JIT_GLOBAL GB_JIT_KERNEL_KRONER_PROTO (GB_jit_kernel)
         // Mask-driven Kronecker
         //--------------------------------------------------------------
 
+        #if !GB_NO_MASK
+
         #ifdef GB_HAS_SELECTOR
 
         if (C->nvec == 0)
@@ -33,6 +35,8 @@ GB_JIT_GLOBAL GB_JIT_KERNEL_KRONER_PROTO (GB_jit_kernel)
         {
             #include "template/GB_kroner_mask_template.c"
         }
+
+        #endif
     }
     else
     {

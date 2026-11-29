@@ -21,6 +21,7 @@ GrB_Info GB_kroner_jit
     const GrB_IndexUnaryOp select,
     const GB_void *y,
     const bool flipij,
+    const bool flipij_sel,
     const GrB_Matrix A,
     const bool A_transpose,
     const GrB_Matrix B,
@@ -48,7 +49,8 @@ GrB_Info GB_kroner_jit
         GB_JIT_KERNEL_KRONER, /* is_ewisemult: */ false, /* C_iso: */ C->iso,
         /* C_in_iso: */ false, C_sparsity, C->type,
         C->p_is_32, C->j_is_32, C->i_is_32,
-        /* M: */ Mask, Mask_struct, Mask_comp, binaryop, flipij, false, A, B) ;
+        /* M: */ Mask, Mask_struct, Mask_comp, binaryop, flipij,
+        (select != NULL && flipij_sel), A, B) ;
 
     // Include both operator and selector information in the JIT kernel name
     // to avoid filename collisions between different specializations.
@@ -60,7 +62,7 @@ GrB_Info GB_kroner_jit
         char *sel_suffix ;
 
         uint64_t sel_hash = GB_encodify_select(&sel_encoding, &sel_suffix,
-            GB_JIT_KERNEL_SELECT_BITMAP, C, select, false, C) ;
+            GB_JIT_KERNEL_SELECT_BITMAP, C, select, flipij_sel, C) ;
 
         if (sel_hash == UINT64_MAX)
         {
@@ -68,7 +70,12 @@ GrB_Info GB_kroner_jit
         }
         else
         {
-            uint64_t hashes[2] = {hash, sel_hash} ;
+            // Include the selector definition (not just its name) in the
+            // kernel identity, so a changed definition cannot reuse a stale
+            // kernel across processes or cache directories.
+            uint64_t defn_hash = (select->defn == NULL) ? 0 :
+                GB_jitifyer_hash (select->defn, select->defn_size, true) ;
+            uint64_t hashes[3] = {hash, sel_hash, defn_hash} ;
             hash = GB_jitifyer_hash(hashes, sizeof(hashes), true) ;
         }
 
