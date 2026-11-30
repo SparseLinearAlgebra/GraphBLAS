@@ -51,100 +51,102 @@
     // C = kron (A,B):count selected entries
     //--------------------------------------------------------------------------
 
-    #pragma omp parallel for num_threads(nthreads) schedule(guided)
-    for (int64_t kC = 0 ; kC < cnvec ; kC++)
-    { 
-        int64_t kA = kC / bnvec ;
-        int64_t kB = kC % bnvec ;
+    #pragma omp parallel for collapse(2) num_threads(nthreads) schedule(guided)
+    for (int64_t kA = 0; kA < anvec; kA++)
+    {
+        for (int64_t kB = 0; kB < bnvec; kB++)
+        {
+            int64_t kC = kA * bnvec + kB ;
 
-        // get B(:,jB), the (kB)th vector of B
-        int64_t jB       = GBh_B (Bh, kB) ;
-        int64_t pB_start = GBp_B (Bp, kB, bvlen) ;
-        int64_t pB_end   = GBp_B (Bp, kB+1, bvlen) ;
-        int64_t bknz     = pB_end - pB_start ;
-        if (bknz == 0) continue ;
-        
-        // get A(:,jA), the (kA)th vector of A
-        int64_t jA = GBh_A (Ah, kA) ;
-        int64_t pA_start = GBp_A (Ap, kA, avlen) ;
-        int64_t pA_end   = GBp_A (Ap, kA+1, avlen) ;
+            // get B(:,jB), the (kB)th vector of B
+            int64_t jB       = GBh_B (Bh, kB) ;
+            int64_t pB_start = GBp_B (Bp, kB, bvlen) ;
+            int64_t pB_end   = GBp_B (Bp, kB+1, bvlen) ;
+            int64_t bknz     = pB_end - pB_start ;
+            if (bknz == 0) continue ;
+            
+            // get A(:,jA), the (kA)th vector of A
+            int64_t jA = GBh_A (Ah, kA) ;
+            int64_t pA_start = GBp_A (Ap, kA, avlen) ;
+            int64_t pA_end   = GBp_A (Ap, kA+1, avlen) ;
 
-        //----------------------------------------------------------------------
-        // get the iso values of A and B
-        //----------------------------------------------------------------------
+            //----------------------------------------------------------------------
+            // get the iso values of A and B
+            //----------------------------------------------------------------------
 
-        GB_DECLAREA (a) ;
-        if (GB_A_ISO)
-        { 
-            GB_GETA (a, Ax, 0, true) ;
-        }
-        GB_DECLAREB (b) ;
-        if (GB_B_ISO)
-        { 
-            GB_GETB (b, Bx, 0, true) ;
-        }
-        GB_void cwork [GB_VLA(csize)] ;
-        GB_C_TYPE *cwork_ptr = (GB_C_TYPE *) cwork ;
-        if (GB_C_ISO)
-        { 
-            // C is iso, so the Kronecker product result is invariant,
-            // compute it once
-            // the positional selector will still be evaluated per-element below
-            GB_KRONECKER_OP (cwork_ptr, 0, a, 0, 0, b, 0, 0) ;
-        }
-
-        for (int64_t pA = pA_start ; pA < pA_end ; pA++)
-        { 
-            //------------------------------------------------------------------
-            // a = A(iA,jA), typecasted to op->xtype
-            //------------------------------------------------------------------
-
-            int64_t iA = GBi_A (Ai, pA, avlen) ;
-            int64_t iAblock = iA * bvlen ;
-            if (!GB_A_ISO)
+            GB_DECLAREA (a) ;
+            if (GB_A_ISO)
             { 
-                GB_GETA (a, Ax, pA, false) ;
+                GB_GETA (a, Ax, 0, true) ;
+            }
+            GB_DECLAREB (b) ;
+            if (GB_B_ISO)
+            { 
+                GB_GETB (b, Bx, 0, true) ;
+            }
+            GB_void cwork [GB_VLA(csize)] ;
+            GB_C_TYPE *cwork_ptr = (GB_C_TYPE *) cwork ;
+            if (GB_C_ISO)
+            { 
+                // C is iso, so the Kronecker product result is invariant,
+                // compute it once
+                // the positional selector will still be evaluated per-element below
+                GB_KRONECKER_OP (cwork_ptr, 0, a, 0, 0, b, 0, 0) ;
             }
 
-            for (int64_t pB = pB_start ; pB < pB_end ; pB++)
+            for (int64_t pA = pA_start ; pA < pA_end ; pA++)
             { 
-                //--------------------------------------------------------------
-                // b = B(iB,jB), typecasted to op->ytype
-                //--------------------------------------------------------------
+                //------------------------------------------------------------------
+                // a = A(iA,jA), typecasted to op->xtype
+                //------------------------------------------------------------------
 
-                int64_t iB = GBi_B (Bi, pB, bvlen) ;
-                if (!GB_B_ISO) 
+                int64_t iA = GBi_A (Ai, pA, avlen) ;
+                int64_t iAblock = iA * bvlen ;
+                if (!GB_A_ISO)
                 { 
-                    GB_GETB (b, Bx, pB, false) ;
+                    GB_GETA (a, Ax, pA, false) ;
                 }
 
-                // compute C(iC,jC) = A(iA,jA) * B(iB,jB) into a temporary buffer
-                if (!GB_C_ISO)
+                for (int64_t pB = pB_start ; pB < pB_end ; pB++)
                 { 
-                    GB_KRONECKER_OP (cwork_ptr, 0, a, iA, jA, b, iB, jB) ;
-                }
-                
-                //--------------------------------------------------------------
-                // check if C(iC,jC) should be retained
-                //--------------------------------------------------------------
-                
-                int64_t iC = iAblock + iB ;
-                int64_t jC = jA * bvdim + jB ;
+                    //--------------------------------------------------------------
+                    // b = B(iB,jB), typecasted to op->ytype
+                    //--------------------------------------------------------------
 
-                // user-defined selector: call the function 
-                // to check the value
-                
-                GB_TEST_KRON_VALUE_OF_ENTRY (result, cwork_ptr) ;
-                
-                if (result)
-                { 
-                    if (P_IS_32)
-                    {
-                        ((uint32_t *) P_PTR) [kC]++ ;
+                    int64_t iB = GBi_B (Bi, pB, bvlen) ;
+                    if (!GB_B_ISO) 
+                    { 
+                        GB_GETB (b, Bx, pB, false) ;
                     }
-                    else
-                    {
-                        ((uint64_t *) P_PTR) [kC]++ ;
+
+                    // compute C(iC,jC) = A(iA,jA) * B(iB,jB) into a temporary buffer
+                    if (!GB_C_ISO)
+                    { 
+                        GB_KRONECKER_OP (cwork_ptr, 0, a, iA, jA, b, iB, jB) ;
+                    }
+                    
+                    //--------------------------------------------------------------
+                    // check if C(iC,jC) should be retained
+                    //--------------------------------------------------------------
+                    
+                    int64_t iC = iAblock + iB ;
+                    int64_t jC = jA * bvdim + jB ;
+
+                    // user-defined selector: call the function 
+                    // to check the value
+                    
+                    GB_TEST_KRON_VALUE_OF_ENTRY (result, cwork_ptr) ;
+                    
+                    if (result)
+                    { 
+                        if (P_IS_32)
+                        {
+                            ((uint32_t *) P_PTR) [kC]++ ;
+                        }
+                        else
+                        {
+                            ((uint64_t *) P_PTR) [kC]++ ;
+                        }
                     }
                 }
             }
