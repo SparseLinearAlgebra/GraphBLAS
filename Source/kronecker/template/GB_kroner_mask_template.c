@@ -222,10 +222,6 @@
                 int64_t i = GBi_M (Mi, p, vlen) ;
                 GrB_Index Mrow = Mask->is_csc ? i : j ; GrB_Index Mcol = Mask->is_csc ? j : i ;
 
-                // extract elements from A and B, 
-                // initialize offset in MTi and MTx,
-                // get result of op, place it in MTx
-
                 if (GB_MASK_STRUCT || (Mask->iso ? ((bool *)Mask->x)[0] : ((bool *)Mask->x)[p]))
                 {
                     GrB_Index arow = A_transpose ? (Mcol / bncols) : (Mrow / bnrows);
@@ -261,16 +257,9 @@
                     iy = B_transpose ? bcol : brow ;
                     jy = B_transpose ? brow : bcol ;
 
-                    // compute C(iC,jC) = A(iA,jA) * B(iB,jB) into a temporary buffer
+                    // compute C(iC,jC) = A(iA,jA) * B(iB,jB)
                     if (!GB_C_ISO) {
-                        // if (flipij)
-                        // {
-                        //     GB_KRONECKER_OP (Cx, pC, a_elem, jx, ix, b_elem, jy, iy) ;
-                        // }
-                        // else 
-                        // {
-                            GB_KRONECKER_OP (Cx, pC, a_elem, ix, jx, b_elem, iy, jy) ;
-                        // }
+                        GB_KRONECKER_OP (Cx, pC, a_elem, ix, jx, b_elem, iy, jy) ;
                     }
                     
                     //--------------------------------------------------------------

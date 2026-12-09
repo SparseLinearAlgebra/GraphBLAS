@@ -50,7 +50,7 @@ GB_JIT_GLOBAL GB_JIT_KERNEL_KRONER_PROTO (GB_jit_kernel)
         {
             #include "template/GB_kroner_count_sel_template.c"
         }
-        else if (select != NULL && !C->iso)
+        else if (select != NULL)
         {
             #include "template/GB_kroner_sel_template.c"
         }

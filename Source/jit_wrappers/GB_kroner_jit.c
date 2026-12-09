@@ -57,26 +57,26 @@ GrB_Info GB_kroner_jit
     char combined_suffix [GB_KLEN] ;
 
     if (hash != UINT64_MAX && select != NULL)
-    {
+    { 
         GB_jit_encoding sel_encoding ;
         char *sel_suffix ;
 
-        uint64_t sel_hash = GB_encodify_select(&sel_encoding, &sel_suffix,
+        uint64_t sel_hash = GB_encodify_select (&sel_encoding, &sel_suffix,
             GB_JIT_KERNEL_SELECT_BITMAP, C, select, flipij_sel, C) ;
 
         if (sel_hash == UINT64_MAX)
-        {
+        { 
             hash = UINT64_MAX ;
         }
         else
-        {
+        { 
             // Include the selector definition (not just its name) in the
             // kernel identity, so a changed definition cannot reuse a stale
             // kernel across processes or cache directories.
             uint64_t defn_hash = (select->defn == NULL) ? 0 :
                 GB_jitifyer_hash (select->defn, select->defn_size, true) ;
             uint64_t hashes[3] = {hash, sel_hash, defn_hash} ;
-            hash = GB_jitifyer_hash(hashes, sizeof(hashes), true) ;
+            hash = GB_jitifyer_hash (hashes, sizeof(hashes), true) ;
         }
 
         int n = snprintf (combined_suffix, sizeof (combined_suffix),

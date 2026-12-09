@@ -190,10 +190,12 @@
         GB_C_TYPE *cwork_ptr = (GB_C_TYPE *) cwork ;
         if (GB_C_ISO)
         { 
-            // C is iso, so the Kronecker product result is invariant,
-            // compute it once
-            // the positional selector will still be evaluated per-element below
-            memcpy(cwork_ptr, C->x, csize);
+            // reuse the precomputed iso value
+            #ifdef GB_JIT_KERNEL
+            memcpy (cwork_ptr, C->x, csize) ;
+            #else
+            memcpy (cwork_ptr, cscalar, csize) ;
+            #endif
         }
 
         #pragma omp for schedule(static)
@@ -210,10 +212,6 @@
 
                 int64_t i = GBi_M (Mi, p, vlen) ;
                 GrB_Index Mrow = Mask->is_csc ? i : j ; GrB_Index Mcol = Mask->is_csc ? j : i ;
-
-                // extract elements from A and B, 
-                // initialize offset in MTi and MTx,
-                // get result of op, place it in MTx
 
                 if (GB_MASK_STRUCT || (Mask->iso ? ((bool *)Mask->x)[0] : ((bool *)Mask->x)[p]))
                 {
@@ -253,14 +251,7 @@
                     // compute C(iC,jC) = A(iA,jA) * B(iB,jB) into a temporary buffer
                     if (!GB_C_ISO)
                     {
-                        // if (flipij)
-                        // {
-                        //     GB_KRONECKER_OP (cwork_ptr, 0, a_elem, jx, ix, b_elem, jy, iy) ;
-                        // }
-                        // else
-                        // {
-                            GB_KRONECKER_OP (cwork_ptr, 0, a_elem, ix, jx, b_elem, iy, jy) ;
-                        // }
+                        GB_KRONECKER_OP (cwork_ptr, 0, a_elem, ix, jx, b_elem, iy, jy) ;
                     }
                     
                     //--------------------------------------------------------------

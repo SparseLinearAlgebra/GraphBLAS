@@ -123,7 +123,10 @@
                     GB_GETB (b, Bx, pB, false) ;
                 }
                 
-                GB_KRONECKER_OP (Cx, pC, a, iA, jA, b, iB, jB) ;
+                if (!GB_C_ISO) 
+                { 
+                    GB_KRONECKER_OP (Cx, pC, a, iA, jA, b, iB, jB) ;
+                }
                     
                 //----------------------------------------------------------
                 // check if C(iC,jC) should be kept in the result
@@ -134,8 +137,7 @@
 
                 // user-defined selector: call the function
                 // to check the value
-
-                GB_TEST_KRON_VALUE_OF_ENTRY (result, CX_PTR(Cx, pC)) ;
+                GB_TEST_KRON_VALUE_OF_ENTRY (result, CX_PTR(Cx, GB_C_ISO ? 0 : pC)) ;
                 
                 if (result)
                 { 

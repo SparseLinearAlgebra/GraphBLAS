@@ -88,10 +88,12 @@
             GB_C_TYPE *cwork_ptr = (GB_C_TYPE *) cwork ;
             if (GB_C_ISO)
             { 
-                // C is iso, so the Kronecker product result is invariant,
-                // compute it once
-                // the positional selector will still be evaluated per-element below
-                GB_KRONECKER_OP (cwork_ptr, 0, a, 0, 0, b, 0, 0) ;
+                // reuse the precomputed iso value
+                #ifdef GB_JIT_KERNEL
+                memcpy (cwork_ptr, C->x, csize) ;
+                #else
+                memcpy (cwork_ptr, cscalar, csize) ;
+                #endif
             }
 
             for (int64_t pA = pA_start ; pA < pA_end ; pA++)

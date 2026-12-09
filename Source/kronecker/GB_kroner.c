@@ -100,22 +100,22 @@ static bool GB_lookup_xoffset
 
 GrB_Info GB_kroner                  // C = kron (A,B)
 (
-    GrB_Matrix C,                   // output matrix
-    const bool C_is_csc,            // desired format of C
-    const GrB_BinaryOp op,          // multiply operator
-    const bool flipij,              // if true, i and j are flipped: z=(x,y,j,i)
-    const GrB_Matrix A_in,          // input matrix
-    bool A_is_pattern,              // true if values of A are not used
-    bool A_transpose,
-    const GrB_Matrix B_in,          // input matrix
-    bool B_is_pattern,              // true if values of B are not used
-    bool B_transpose,
-    const GrB_Matrix Mask,          // optional mask for C, unused if NULL
-    const bool Mask_comp,           // if true, use !Mask
-    const bool Mask_struct,         // if true, use only the structure of Mask
-    const GrB_IndexUnaryOp select,  // optional selector for C, unused if NULL
-    const bool flipij_sel,          // if true, i and j are flipped for selector
-    const GrB_Scalar Thunk,         // third input: scalar y
+    GrB_Matrix C,                       // output matrix
+    const bool C_is_csc,                // desired format of C
+    const GrB_BinaryOp op,              // multiply operator
+    const bool flipij,                  // if true, i and j are flipped: z=(x,y,j,i)
+    const GrB_Matrix A_in,              // input matrix
+    bool A_is_pattern,                  // true if values of A are not used
+    bool A_transpose,   
+    const GrB_Matrix B_in,              // input matrix
+    bool B_is_pattern,                  // true if values of B are not used
+    bool B_transpose,   
+    const GrB_Matrix Mask,              // optional mask for C, unused if NULL
+    const bool Mask_comp,               // if true, use !Mask
+    const bool Mask_struct,             // if true, use only the structure of Mask
+    const GrB_IndexUnaryOp select_in,   // optional selector for C, unused if NULL
+    const bool flipij_sel,              // if true, i and j are flipped for selector
+    const GrB_Scalar Thunk,             // third input: scalar y
     GB_Werk Werk
 )
 {
@@ -221,9 +221,10 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     // get selector
     //--------------------------------------------------------------------------
 
+    GrB_IndexUnaryOp select = select_in ;
     GxB_index_unary_function sel = (select == NULL) ? NULL : select->idxunop_function ;
     GB_Opcode opcode_sel = (select == NULL) ? GB_NOP_code : select->opcode ;
-    // positional ops or user-defined idxunops never result in an iso matrix
+    // positional and user-defined selectors may depend on entry indices
     bool sel_is_positional = (select != NULL) &&
         (GB_OPCODE_IS_POSITIONAL(opcode_sel) || (opcode_sel == GB_USER_idxunop_code)) ;
 
@@ -248,6 +249,27 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     const size_t csize = ctype->size ;
     GB_void cscalar [GB_VLA(csize)] ;
     bool C_iso = GB_emult_iso (cscalar, ctype, A, B, op) ;
+
+    bool iso_rejected = false ;
+    
+    if (sel != NULL && C_iso && !sel_is_positional)
+    { 
+        GrB_Type xtype = select->xtype ;
+        GB_void xscalar [GB_VLA(xtype->size)] ;
+
+        GB_cast_scalar (xscalar, xtype->code,
+            cscalar, ccode, csize) ;
+
+        ASSERT (select->ztype == GrB_BOOL) ;
+
+        bool keep = false ;
+        sel (&keep, xscalar, 0, 0, y) ;
+
+        iso_rejected = !keep ;
+
+        sel = NULL ;
+        select = NULL ;
+    }
 
     //--------------------------------------------------------------------------
     // compute info of the output matrix C
@@ -280,13 +302,12 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     // count entries retained by the selector
     //--------------------------------------------------------------------------
     
-    GrB_Index cnz = (sel == NULL && !use_mask) ? cnzmax : 0 ;
+    GrB_Index cnz = (!iso_rejected && sel == NULL && !use_mask) ? cnzmax : 0 ;
     int64_t nvec_nonempty = 0 ;
     
     bool Cp_is_32, Cj_is_32, Ci_is_32 ;
     
-    const bool need_count = use_mask ||
-        (sel != NULL && (!C_iso || sel_is_positional)) ;
+    const bool need_count = !iso_rejected && (use_mask || sel != NULL) ;
     if (need_count)
     { 
         const uint64_t count_max = use_mask ? GB_nnz (Mask) : cnzmax ;
@@ -418,7 +439,6 @@ GrB_Info GB_kroner                  // C = kron (A,B)
                 {                                                                               \
                                                                                                 \
                     /* C is iso */                                                              \
-                                                                                                \
                     if (select->xtype == NULL)                                                  \
                     {                                                                           \
                         /* C is iso and selector does not use the value */                      \
@@ -684,30 +704,13 @@ GrB_Info GB_kroner                  // C = kron (A,B)
         }
     }
 
-    //--------------------------------------------------------------------------
-    // update C_iso based on the selector
-    //--------------------------------------------------------------------------
-    
-    // if the selector is positional, it may have altered the values, so C 
-    // can no longer be guaranteed to be iso
-    C_iso = C_iso && !sel_is_positional ;
-    if (C_iso)
+    if (C_iso) 
     { 
-        if (sel != NULL)
-        {
-            bool result = false ;
-            sel (&result, cscalar, 0, 0, y) ;
-            if (result) 
-            {
-                cnz = cnzmax ;
-            }
-        }
-        
         // the values of A and B are no longer needed if C is iso
         GBURBLE ("(iso kron) ") ;
         A_is_pattern = true ;
         B_is_pattern = true ;
-    }
+    }            
 
     //--------------------------------------------------------------------------
     // allocate the output matrix C
@@ -715,18 +718,16 @@ GrB_Info GB_kroner                  // C = kron (A,B)
 
     // determine the p_is_32, j_is_32, and i_is_32 settings for the new matrix
 
-    if (sel == NULL || C_iso)
+    if (!need_count)
     {
         GB_determine_pji_is_32 (&Cp_is_32, &Cj_is_32, &Ci_is_32,
             C_sparsity, cnz, (int64_t) cvlen, (int64_t) cvdim, Werk) ;
     }
 
-
     // C_is_hyper special case: allocate only nvec_nonempty vectors
-    int64_t final_nvec = (C_is_hyper &&
-        (use_mask || (!C_iso && sel != NULL))) ? nvec_nonempty : cnvec ;
+    int64_t final_nvec = (C_is_hyper && need_count) ? nvec_nonempty : cnvec ;
     
-        // Empty Kronecker result: construct a valid empty matrix
+    // Empty Kronecker result: construct a valid empty matrix
     if (cnz == 0)
     {
         C_sparsity = GxB_HYPERSPARSE;
@@ -827,12 +828,9 @@ GrB_Info GB_kroner                  // C = kron (A,B)
                 const int64_t bknz = (Bp == NULL) ? bvlen :
                     (GB_IGET (Bp, kB+1) - GB_IGET (Bp, kB)) ;
                 // determine # entries in C(:,jC), the (kC)th vector of C
-                // int64_t kC = kA * bnvec + kB ;
-                // Cp [kC] = aknz * bknz ;
                 GB_ISET (Cp, kC, aknz * bknz) ;
                 if (C_is_hyper)
                 { 
-                    // Ch [kC] = jA * bvdim + jB ;
                     GB_ISET (Ch, kC, jA * bvdim + jB) ;
                 }
             }
@@ -883,7 +881,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
     // Borrow p for filling, then restore hp before workspace cleanup
     void *temporary_p = C->p ;
     bool temporary_p_is_32 = C->p_is_32 ;
-    if (p != NULL && C_is_hyper && (use_mask || !C_iso))
+    if (p != NULL && C_is_hyper && need_count)
     {
         C->p = p ;
         C->p_is_32 = C_stub->p_is_32 ;
@@ -915,7 +913,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
         size_t zsize, xsize ;
         GB_cast_function cast_Z_to_bool = NULL, cast_C_to_X = NULL ;
 
-        if (sel != NULL && !C_iso)
+        if (sel != NULL)
         {
             zcode = select->ztype->code ;
             xcode = (select->xtype == NULL) ? 0 : select->xtype->code ;
@@ -1021,7 +1019,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
         #include "ewise/include/GB_ewise_shared_definitions.h"
         if (use_mask)
         {
-            if (sel != NULL && !C_iso)
+            if (sel != NULL)
             {
                 #define GB_HAS_SELECTOR 1
                 #include "kronecker/template/GB_kroner_mask_template.c"
@@ -1032,7 +1030,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
                 #include "kronecker/template/GB_kroner_mask_template.c"
             }
         }
-        else if (sel != NULL && !C_iso)
+        else if (sel != NULL)
         { 
             #include "kronecker/template/GB_kroner_sel_template.c"
         }
@@ -1044,7 +1042,7 @@ GrB_Info GB_kroner                  // C = kron (A,B)
         info = GrB_SUCCESS ;
     }
     
-    if (sel != NULL && !C_iso && !C_is_hyper && Cp_is_32 && !C->p_is_32)
+    if (need_count && !C_is_hyper && Cp_is_32 && !C->p_is_32)
     {
         uint8_t *raw = (uint8_t *) C->p ;
 

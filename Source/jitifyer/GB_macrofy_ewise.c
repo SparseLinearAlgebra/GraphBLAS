@@ -289,6 +289,13 @@ void GB_macrofy_ewise           // construct all macros for GrB_eWise
 
     if (select != NULL && is_kron)
     {
+        // the selector may need the actual type of C even when C is iso
+        if (C_iso)
+        {
+            fprintf (fp, "#undef GB_C_TYPE\n") ;
+            GB_macrofy_type (fp, "C", "_", ctype->name) ;
+        }
+
         fprintf (fp, "#define GB_HAS_SELECTOR 1\n") ;
 
         //----------------------------------------------------------------------
