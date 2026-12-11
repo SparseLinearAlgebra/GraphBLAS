@@ -341,6 +341,18 @@ GrB_Info GB_kron                    // C<M> = accum (C, kron(A,B))
     // C<M> = accum (C,T): accumulate the results into C via the mask
     //--------------------------------------------------------------------------
 
-    return (GB_accum_mask (C, NULL, NULL, accum, &T, C_replace, Mask_comp,
-        Mask_struct, Werk)) ;
+    // Result is a pure C=T (no accum, replace, mask baked into T or absent):
+    // transplant T straight into C. A, B, M are fully consumed by GB_kroner, so
+    // overwriting C is safe even if C aliases one of them.
+    if (accum == NULL && C_replace && (M == NULL || Mask_is_applicable))
+    {
+        return (GB_transplant (C, C->type, &T, Werk)) ;
+    }
+    
+    // The mask is baked into T only when it is non-complemented AND not the
+    // no-accum/no-replace (append) case (where a bare C=T would clear C's
+    // unmasked entries). Otherwise pass M to GB_accum_mask.
+    const bool mask_baked = Mask_is_applicable && (accum != NULL || C_replace) ;
+    return (GB_accum_mask (C, mask_baked ? NULL : M, NULL, accum, &T,
+        C_replace, Mask_comp, Mask_struct, Werk)) ;
 }
