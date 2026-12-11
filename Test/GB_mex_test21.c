@@ -133,7 +133,7 @@ void mexFunction
         /* is32: */ false, false, false,
         /* M: */ NULL, false, false, GrB_LAND, false, false, A, B) ;
     GB_macrofy_ewise (fp, method_code, GB_JIT_KERNEL_ADD,
-        GrB_LAND, GrB_BOOL, GrB_BOOL, GrB_BOOL) ;
+        GrB_LAND, NULL, GrB_BOOL, GrB_BOOL, GrB_BOOL) ;
 
     HEADER ;
     fprintf (fp, "GB_enumify_ewise / GB_macrofy_ewise, C non iso\n") ;
@@ -143,7 +143,7 @@ void mexFunction
         /* is32: */ false, false, false,
         /* M: */ NULL, false, false, GrB_LAND, false, false, A, B) ;
     GB_macrofy_ewise (fp, method_code, GB_JIT_KERNEL_ADD,
-        GrB_LAND, GrB_BOOL, GrB_BOOL, GrB_BOOL) ;
+        GrB_LAND, NULL, GrB_BOOL, GrB_BOOL, GrB_BOOL) ;
 
     //--------------------------------------------------------------------------
     // GB_enumify_mxm / GB_macrofy_mxm

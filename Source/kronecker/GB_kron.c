@@ -27,6 +27,7 @@
 #include "mxm/GB_mxm.h"
 #include "transpose/GB_transpose.h"
 #include "mask/GB_accum_mask.h"
+#include "scalar/GB_Scalar_wrap.h"
 
 GrB_Info GB_kron                    // C<M> = accum (C, kron(A,B))
 (
@@ -41,6 +42,8 @@ GrB_Info GB_kron                    // C<M> = accum (C, kron(A,B))
     bool A_transpose,               // if true, use A' instead of A
     const GrB_Matrix B,             // input matrix
     bool B_transpose,               // if true, use B' instead of B
+    const GrB_IndexUnaryOp sel_in,  // optional selector for C, unused if NULL
+    const GrB_Scalar Thunk,         // third input: scalar y
     GB_Werk Werk
 )
 {
@@ -55,9 +58,45 @@ GrB_Info GB_kron                    // C<M> = accum (C, kron(A,B))
     struct GB_Matrix_opaque T_header, AT_header, BT_header ;
     GrB_Matrix T = NULL, AT = NULL, BT = NULL ;
     GrB_BinaryOp op = op_in ;
+    GrB_IndexUnaryOp sel = sel_in ;
 
     GB_RETURN_IF_NULL_OR_FAULTY (op) ;
     GB_RETURN_IF_FAULTY_OR_POSITIONAL (accum) ;
+
+    if (sel != NULL)
+    {
+        GB_RETURN_IF_NULL_OR_FAULTY (sel) ;
+        GB_RETURN_IF_NULL_OR_INVALID (Thunk) ;
+        GB_MATRIX_WAIT (Thunk) ;
+        if (GB_nnz ((GrB_Matrix) Thunk) == 0)
+        {
+            GB_ERROR (GrB_EMPTY_OBJECT,
+                "Thunk for Kronecker selector [%s] cannot be empty", sel->name) ;
+        }
+        if (!GB_Type_compatible (op->ztype, sel->xtype))
+        {
+            GB_ERROR (GrB_DOMAIN_MISMATCH,
+                "Incompatible type for Kronecker:\n"
+                "selector input type [%s]\n"
+                "cannot be typecast to operator Kronecker result type [%s]",
+                op->ztype->name, sel->xtype->name) ;
+        }
+        if (!GB_Type_compatible (GrB_BOOL, sel->ztype))
+        {
+            GB_ERROR (GrB_DOMAIN_MISMATCH,
+                "Output of user-defined IndexUnaryOp [%s] is [%s]\n"
+                "which cannot be typecasted to bool\n",
+                sel->name, sel->ztype->name) ;
+        }
+        if (!GB_Type_compatible (Thunk->type, sel->ytype))
+        {
+            GB_ERROR (GrB_DOMAIN_MISMATCH,
+                "Incompatible type for Kronecker:\n"
+                "Kronecker Thunk type [%s] and selector scalar type [%s]"
+                " not compatible",
+                Thunk->type->name, sel->ytype->name) ;
+        }
+    }
 
     ASSERT_MATRIX_OK (C, "C input for GB_kron", GB0) ;
     ASSERT_MATRIX_OK_OR_NULL (M, "M for GB_kron", GB0) ;
@@ -108,13 +147,14 @@ GrB_Info GB_kron                    // C<M> = accum (C, kron(A,B))
     // transpose A and B if requested
     //--------------------------------------------------------------------------
 
-    bool T_is_csc = C->is_csc ;
-    if (T_is_csc != A->is_csc)
+    const bool Mask_is_applicable = (M != NULL && !Mask_comp);
+    const bool T_is_csc = Mask_is_applicable ? M->is_csc : C->is_csc;
+    if (!Mask_is_applicable && T_is_csc != A->is_csc)
     { 
         // Negate A_transpose
         A_transpose = !A_transpose ;
     }
-    if (T_is_csc != B->is_csc)
+    if (!Mask_is_applicable && T_is_csc != B->is_csc)
     { 
         // Negate B_transpose
         B_transpose = !B_transpose ;
@@ -123,38 +163,177 @@ GrB_Info GB_kron                    // C<M> = accum (C, kron(A,B))
     // do not flipij the builtin positional ops (FIRSTI, and friends);
     // this is no longer needed with the new index binary ops.
     bool flipij = (!T_is_csc) ;
+    bool flipij_sel = flipij ;
+
+    GB_Opcode opcode_sel = (sel == NULL) ? GB_NOP_code : sel->opcode ;
+
+    bool negate_thunk = false ;
+
+    if (flipij_sel && GB_IS_INDEXUNARYOP_CODE_POSITIONAL (opcode_sel))
+    { 
+
+        //----------------------------------------------------------------------
+        // tril, triu, diag, offdiag, ...: handle the flip
+        //----------------------------------------------------------------------
+
+        // The built-in operators are modified so they can always work as if A
+        // were in CSC format.  If A is not in CSC, then the operation is
+        // flipped.
+
+        switch (opcode_sel)
+        {
+            // TRIL becomes TRIU with thunk negated
+            case GB_TRIL_idxunop_code : 
+                negate_thunk = true ;
+                sel = GrB_TRIU ;
+                break ;
+
+            // TRIU becomes TRIL with thunk negated
+            case GB_TRIU_idxunop_code : 
+                negate_thunk = true ;
+                sel = GrB_TRIL ;
+                break ;
+
+            // DIAG, OFFDIAG, DIAGINDEX: same op, but negate the thunk
+            case GB_DIAG_idxunop_code : 
+            case GB_OFFDIAG_idxunop_code : 
+            case GB_DIAGINDEX_idxunop_code : 
+                negate_thunk = true ;
+                break ;
+
+            // ROWINDEX becomes COLINDEX
+            case GB_ROWINDEX_idxunop_code  : 
+                // i+thunk becomes j+thunk: no change to thunk
+                sel = (sel->ztype == GrB_INT32) ? GrB_COLINDEX_INT32
+                                                : GrB_COLINDEX_INT64 ;
+                break ;
+
+            // COLINDEX becomes ROWINDEX
+            case GB_COLINDEX_idxunop_code  : 
+                // j+thunk becomes i+thunk: no change to thunk
+                sel = (sel->ztype == GrB_INT32) ? GrB_ROWINDEX_INT32
+                                                : GrB_ROWINDEX_INT64 ;
+                break ;
+
+            // COLLE becomes ROWLE
+            case GB_COLLE_idxunop_code : 
+                // j <= thunk becomes i <= thunk: no change to thunk
+                sel = GrB_ROWLE ;
+                break ;
+
+            // COLGT becomes ROWGT
+            case GB_COLGT_idxunop_code : 
+                // j > thunk becomes i > thunk: no change to thunk
+                sel = GrB_ROWGT ;
+                break ;
+
+            // ROWLE becomes COLLE
+            case GB_ROWLE_idxunop_code : 
+                // i <= thunk becomes j <= thunk: no change to thunk
+                sel = GrB_COLLE ;
+                break ;
+
+            // ROWGT becomes COLGT
+            case GB_ROWGT_idxunop_code : 
+                // i > thunk becomes j > thunk: no change to thunk
+                sel = GrB_COLGT ;
+                break ;
+
+            default:;
+        }
+
+        // flipij_sel is now false for any positional operator
+        flipij_sel = false ;
+    }
+    
+    if (sel != NULL && opcode_sel != GB_USER_idxunop_code)
+    { 
+        // flipij can still be true but is only needed for if the
+        // GrB_IndexUnaryOp is user-defined.  So set here it to false for all
+        // but user-defined ops.
+        flipij_sel = false ;
+    }
+
+    //--------------------------------------------------------------------------
+    // negate the Thunk if needed
+    //--------------------------------------------------------------------------
+
+    GrB_Scalar Thunk2 ;
+    struct GB_Scalar_opaque Thunk2_header ;
+    int64_t ithunk = 0 ;
+    if (negate_thunk)
+    { 
+        // Thunk = -(int64_t) Thunk
+        GB_cast_scalar (&ithunk, GB_INT64_code, Thunk->x, Thunk->type->code,
+            sizeof (int64_t)) ;
+        ithunk = -ithunk ;
+        Thunk2 = GB_Scalar_wrap (&Thunk2_header, GrB_INT64, &ithunk) ;
+    }
+    else
+    { 
+        // use Thunk as-is
+        Thunk2 = Thunk ;
+    }
 
     bool A_is_pattern, B_is_pattern ;
     GB_binop_pattern (&A_is_pattern, &B_is_pattern, false, op->opcode) ;
-    if (A_transpose)
-    { 
-        // AT = A' and typecast to op->xtype
-        GBURBLE ("(A transpose) ") ;
-        GB_CLEAR_MATRIX_HEADER (AT, &AT_header) ;
-        GB_OK (GB_transpose_cast (AT, op->xtype, T_is_csc, A, A_is_pattern,
-            Werk)) ;
-        ASSERT_MATRIX_OK (AT, "AT kron", GB0) ;
-    }
+    if (!Mask_is_applicable)
+    {
+        if (A_transpose)
+        { 
+            // AT = A' and typecast to op->xtype
+            GBURBLE ("(A transpose) ") ;
+            GB_CLEAR_MATRIX_HEADER (AT, &AT_header) ;
+            GB_OK (GB_transpose_cast (AT, op->xtype, T_is_csc, A, A_is_pattern,
+                Werk)) ;
+            ASSERT_MATRIX_OK (AT, "AT kron", GB0) ;
+        }
 
-    if (B_transpose)
-    { 
-        // BT = B' and typecast to op->ytype
-        GBURBLE ("(B transpose) ") ;
-        GB_CLEAR_MATRIX_HEADER (BT, &BT_header) ;
-        GB_OK (GB_transpose_cast (BT, op->ytype, T_is_csc, B, B_is_pattern,
-            Werk)) ;
-        ASSERT_MATRIX_OK (BT, "BT kron", GB0) ;
+        if (B_transpose)
+        { 
+            // BT = B' and typecast to op->ytype
+            GBURBLE ("(B transpose) ") ;
+            GB_CLEAR_MATRIX_HEADER (BT, &BT_header) ;
+            GB_OK (GB_transpose_cast (BT, op->ytype, T_is_csc, B, B_is_pattern,
+                Werk)) ;
+            ASSERT_MATRIX_OK (BT, "BT kron", GB0) ;
+        }
     }
-
+    
     //--------------------------------------------------------------------------
     // T = kron(A,B)
     //--------------------------------------------------------------------------
 
-    GB_CLEAR_MATRIX_HEADER (T, &T_header) ;
-    GB_OK (GB_kroner (T, T_is_csc, op, flipij,
-        A_transpose ? AT : A, A_is_pattern,
-        B_transpose ? BT : B, B_is_pattern, Werk)) ;
+    const GrB_Matrix A_kron =
+    (!Mask_is_applicable && A_transpose) ? AT : A;
 
+    const GrB_Matrix B_kron =
+        (!Mask_is_applicable && B_transpose) ? BT : B;
+
+    const bool A_kron_transpose =
+        Mask_is_applicable ? A_transpose : false;
+
+    const bool B_kron_transpose =
+        Mask_is_applicable ? B_transpose : false;
+
+    GB_CLEAR_MATRIX_HEADER (T, &T_header) ;
+    GB_OK (GB_kroner (T, T_is_csc, op, Mask_is_applicable ? false : flipij,
+        A_kron, A_is_pattern, A_kron_transpose,
+        B_kron, B_is_pattern, B_kron_transpose,
+        M, Mask_comp, Mask_struct,
+        sel, flipij_sel, Thunk2, Werk)) ;
+
+    if (T->is_csc != C->is_csc)
+    {
+        info = GB_transpose_in_place(T, T_is_csc, Werk);
+
+        if (info != GrB_SUCCESS)
+        {
+            GB_Matrix_free(&T);
+            GB_FREE_WORKSPACE ;
+            return info;
+        }
+    }
     GB_FREE_WORKSPACE ;
     ASSERT_MATRIX_OK (T, "T = kron(A,B)", GB0) ;
 
@@ -162,7 +341,18 @@ GrB_Info GB_kron                    // C<M> = accum (C, kron(A,B))
     // C<M> = accum (C,T): accumulate the results into C via the mask
     //--------------------------------------------------------------------------
 
-    return (GB_accum_mask (C, M, NULL, accum, &T, C_replace, Mask_comp,
-        Mask_struct, Werk)) ;
+    // Result is a pure C=T (no accum, replace, mask baked into T or absent):
+    // transplant T straight into C. A, B, M are fully consumed by GB_kroner, so
+    // overwriting C is safe even if C aliases one of them.
+    if (accum == NULL && C_replace && (M == NULL || Mask_is_applicable))
+    {
+        return (GB_transplant (C, C->type, &T, Werk)) ;
+    }
+    
+    // The mask is baked into T only when it is non-complemented AND not the
+    // no-accum/no-replace (append) case (where a bare C=T would clear C's
+    // unmasked entries). Otherwise pass M to GB_accum_mask.
+    const bool mask_baked = Mask_is_applicable && (accum != NULL || C_replace) ;
+    return (GB_accum_mask (C, mask_baked ? NULL : M, NULL, accum, &T,
+        C_replace, Mask_comp, Mask_struct, Werk)) ;
 }
-
